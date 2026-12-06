@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Fritz!Analyze – DSL-Monitor</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%231f6feb'/><path d='M5 22l6-8 5 5 5-9 6 12' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" width="30" height="30"><rect width="32" height="32" rx="7" fill="#1f6feb"/><path d="M5 22l6-8 5 5 5-9 6 12" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <div>
+      <div class="title">Fritz!Analyze <span id="mockBadge" class="badge warn hidden">MOCK</span></div>
+      <div class="sub" id="deviceLine">–</div>
+    </div>
+  </div>
+  <div class="top-right">
+    <span id="statusPill" class="pill">…</span>
+    <span class="muted" id="lastPoll">–</span>
+    <button class="btn ghost" id="btnPoll" title="Sofort eine Abfrage durchführen">Jetzt abfragen</button>
+    <button class="btn" id="btnSnapshot" title="Vollständigen Snapshot als Ereignis speichern">Snapshot speichern</button>
+  </div>
+</header>
+
+<main>
+  <div id="alertBox" class="alert hidden"></div>
+
+  <section class="cards" id="cards">
+    <div class="card"><div class="label">Verbindung</div><div class="value" id="cConn">–</div><div class="hint" id="cConnSub">–</div></div>
+    <div class="card"><div class="label">Sync-Rate ↓ / ↑</div><div class="value" id="cRate">–</div><div class="hint" id="cRateSub">–</div></div>
+    <div class="card"><div class="label">SNR-Marge ↓ / ↑</div><div class="value" id="cSnr">–</div><div class="hint" id="cSnrSub">–</div></div>
+    <div class="card"><div class="label">Dämpfung ↓ / ↑</div><div class="value" id="cAtt">–</div><div class="hint" id="cAttSub">–</div></div>
+    <div class="card"><div class="label">CRC-Fehler 24 h ↓ / ↑</div><div class="value" id="cCrc">–</div><div class="hint" id="cCrcSub">–</div></div>
+    <div class="card"><div class="label">ES / SES 24 h</div><div class="value" id="cEs">–</div><div class="hint" id="cEsSub">–</div></div>
+    <div class="card"><div class="label">Resyncs / Ereignisse 24 h</div><div class="value" id="cRes">–</div><div class="hint" id="cResSub">–</div></div>
+    <div class="card"><div class="label">DSL-Verbindungsdauer</div><div class="value" id="cUp">–</div><div class="hint" id="cUpSub">–</div></div>
+  </section>
+
+  <section class="toolbar">
+    <div class="seg" id="rangeSeg">
+      <button data-r="1h">1 h</button><button data-r="6h">6 h</button><button data-r="24h" class="on">24 h</button>
+      <button data-r="7d">7 T</button><button data-r="30d">30 T</button>
+    </div>
+    <div class="custom">
+      <input type="datetime-local" id="fromIn"> <span class="muted">bis</span> <input type="datetime-local" id="toIn">
+      <button class="btn ghost" id="btnCustom">Anzeigen</button>
+    </div>
+    <div class="spacer"></div>
+    <a class="btn ghost" id="lnkCsv" href="#">Messwerte CSV</a>
+    <a class="btn ghost" id="lnkReport" href="#" target="_blank">Bericht (Zeitraum)</a>
+  </section>
+
+  <section class="charts">
+    <div class="panel"><h3>Synchronisationsrate <small>Mbit/s</small></h3><div class="cw"><canvas id="chRate"></canvas></div></div>
+    <div class="panel"><h3>SNR-Marge <small>dB</small></h3><div class="cw"><canvas id="chSnr"></canvas></div></div>
+    <div class="panel"><h3>CRC- / FEC-Fehler je Intervall</h3><div class="cw"><canvas id="chErr"></canvas></div></div>
+    <div class="panel"><h3>Fehlersekunden (ES / SES) je Intervall</h3><div class="cw"><canvas id="chEs"></canvas></div></div>
+    <div class="panel"><h3>Dämpfung <small>dB</small></h3><div class="cw"><canvas id="chAtt"></canvas></div></div>
+    <div class="panel"><h3>Verbindungsdauer <small>Stunden</small></h3><div class="cw"><canvas id="chUp"></canvas></div></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h3>Ereignisse <small id="evCount"></small></h3>
+      <div class="actions">
+        <select id="evFilter">
+          <option value="">Alle Typen</option>
+          <option value="wan_outage">WAN-Ausfall (Webhook)</option>
+          <option value="dsl_down">DSL-Sync verloren</option>
+          <option value="resync">Resync</option>
+          <option value="ppp_down">PPP getrennt</option>
+          <option value="ppp_reconnect">PPP-Neueinwahl</option>
+          <option value="box_unreachable">FRITZ!Box nicht erreichbar</option>
+          <option value="manual">Manuell</option>
+        </select>
+        <label class="muted"><input type="checkbox" id="evInRange" checked> nur gewählter Zeitraum</label>
+        <a class="btn ghost" id="lnkEvJson" href="/api/events.json">JSON</a>
+        <a class="btn ghost" id="lnkEvCsv" href="/api/events.csv">CSV</a>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="events">
+        <thead><tr><th>Nr.</th><th>Beginn</th><th>Dauer</th><th>Ereignis</th><th>Quelle</th><th>Sync ↓/↑</th><th>SNR ↓/↑</th><th></th></tr></thead>
+        <tbody id="evBody"><tr><td colspan="8" class="muted">Lade …</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel info">
+    <h3>UniFi-Webhook</h3>
+    <p>Im UniFi Alarm Manager als Webhook (POST) eintragen – Token als Query-Parameter oder Header <code>X-Webhook-Token</code>:</p>
+    <pre id="hookUrl"></pre>
+    <p class="muted" id="hookState"></p>
+  </section>
+</main>
+
+<footer class="foot">Fritz!Analyze · Daten bleiben lokal · <a href="/healthz">Status</a></footer>
+
+<script src="/static/vendor/chart.umd.min.js"></script>
+<script src="/static/vendor/chartjs-adapter-date-fns.bundle.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

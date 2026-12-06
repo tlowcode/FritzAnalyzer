@@ -1,0 +1,33 @@
+services:
+  fritz-analyze:
+    build: .
+    image: fritz-analyze:latest
+    container_name: fritz-analyze
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: ${TZ:-Europe/Berlin}
+    volumes:
+      - ./data:/data
+
+  # Testbetrieb ohne echte FRITZ!Box:  docker compose --profile mock up --build fritz-analyze-mock
+  fritz-analyze-mock:
+    profiles: ["mock"]
+    build: .
+    image: fritz-analyze:latest
+    container_name: fritz-analyze-mock
+    ports:
+      - "8001:8000"
+    environment:
+      TZ: Europe/Berlin
+      FRITZ_MOCK: "true"
+      MOCK_SEED_HOURS: "48"
+      WEBHOOK_TOKEN: "test123"
+      POLL_INTERVAL: "15"
+      DB_PATH: /data/fritz-analyze-mock.db
+    volumes:
+      - ./data:/data

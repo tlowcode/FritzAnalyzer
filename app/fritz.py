@@ -1,0 +1,322 @@
+"""FRITZ!Box client: TR-064 (SOAP, Digest-Auth) plus optional data.lua (web UI JSON)."""
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import time
+import xml.etree.ElementTree as ET
+from typing import Any
+
+import httpx
+
+from .config import Settings
+
+log = logging.getLogger("fritz")
+
+DEFAULT_CONTROL_URLS = {
+    "urn:dslforum-org:service:DeviceInfo:1": "/upnp/control/deviceinfo",
+    "urn:dslforum-org:service:WANDSLInterfaceConfig:1": "/upnp/control/wandslifconfig1",
+    "urn:dslforum-org:service:WANDSLLinkConfig:1": "/upnp/control/wandsllinkconfig1",
+    "urn:dslforum-org:service:WANCommonInterfaceConfig:1": "/upnp/control/wancommonifconfig1",
+    "urn:dslforum-org:service:WANPPPConnection:1": "/upnp/control/wanpppconn1",
+    "urn:dslforum-org:service:WANIPConnection:1": "/upnp/control/wanipconnection1",
+}
+
+SID_NONE = "0000000000000000"
+
+
+class FritzError(Exception):
+    pass
+
+
+def _strip_ns(tag: str) -> str:
+    return tag.split("}", 1)[-1]
+
+
+def _num(v: Any) -> float | None:
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        m = re.search(r"-?\d+(?:[.,]\d+)?", str(v))
+        return float(m.group(0).replace(",", ".")) if m else None
+
+
+class FritzClient:
+    def __init__(self, s: Settings):
+        self.s = s
+        self.base = f"http://{s.fritz_host}:{s.tr064_port}"
+        self.web = f"http://{s.fritz_host}" + ("" if s.web_port == 80 else f":{s.web_port}")
+        self.http = httpx.AsyncClient(timeout=s.request_timeout)
+        self.auth = httpx.DigestAuth(s.fritz_user, s.fritz_password) if s.fritz_user or s.fritz_password else None
+        self.control_urls: dict[str, str] = {}
+        self.sid: str | None = None
+        self.datalua_ok: bool | None = None
+        self.datalua_retry_at = 0.0
+
+    async def close(self) -> None:
+        await self.http.aclose()
+
+    # ---------------- TR-064 ----------------
+    async def discover(self) -> None:
+        try:
+            r = await self.http.get(f"{self.base}/tr64desc.xml")
+            r.raise_for_status()
+            root = ET.fromstring(r.content)
+            urls = {}
+            for svc in root.iter():
+                if _strip_ns(svc.tag) != "service":
+                    continue
+                fields = {_strip_ns(c.tag): (c.text or "").strip() for c in svc}
+                if fields.get("serviceType") and fields.get("controlURL"):
+                    urls.setdefault(fields["serviceType"], fields["controlURL"])
+            self.control_urls = urls
+            log.info("TR-064: %d Dienste gefunden", len(urls))
+        except Exception as e:  # noqa: BLE001
+            log.warning("TR-064 Discovery fehlgeschlagen (%s), nutze Standard-URLs", e)
+            self.control_urls = {}
+
+    async def soap(self, service: str, action: str, **args: Any) -> dict[str, str]:
+        if not self.control_urls:
+            await self.discover()
+        url = self.control_urls.get(service) or DEFAULT_CONTROL_URLS.get(service)
+        if not url:
+            raise FritzError(f"Dienst {service} nicht verfügbar")
+        arg_xml = "".join(f"<{k}>{v}</{k}>" for k, v in args.items())
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+            f'<s:Body><u:{action} xmlns:u="{service}">{arg_xml}</u:{action}></s:Body></s:Envelope>'
+        )
+        headers = {"Content-Type": 'text/xml; charset="utf-8"', "SOAPAction": f'"{service}#{action}"'}
+        r = await self.http.post(self.base + url, content=body, headers=headers, auth=self.auth)
+        if r.status_code == 401:
+            raise FritzError("TR-064: Anmeldung fehlgeschlagen (401) – Benutzer/Passwort prüfen")
+        if r.status_code >= 400:
+            raise FritzError(f"TR-064 {action}: HTTP {r.status_code}")
+        root = ET.fromstring(r.content)
+        out: dict[str, str] = {}
+        for el in root.iter():
+            if _strip_ns(el.tag).endswith("Response"):
+                for c in el:
+                    out[_strip_ns(c.tag)] = (c.text or "").strip()
+        return out
+
+    async def _try(self, service: str, action: str) -> dict[str, str]:
+        try:
+            return await self.soap(service, action)
+        except FritzError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.debug("%s#%s fehlgeschlagen: %s", service, action, e)
+            return {}
+
+    # ---------------- data.lua ----------------
+    async def login(self) -> str:
+        r = await self.http.get(f"{self.web}/login_sid.lua", params={"version": "2"})
+        root = ET.fromstring(r.content)
+        sid = root.findtext("SID") or SID_NONE
+        if sid != SID_NONE:
+            return sid
+        challenge = root.findtext("Challenge") or ""
+        user = self.s.fritz_user or (root.findtext(".//User[@last='1']") or "")
+        pw = self.s.fritz_password
+        if challenge.startswith("2$"):
+            _, it1, salt1, it2, salt2 = challenge.split("$")
+            h1 = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt1), int(it1))
+            h2 = hashlib.pbkdf2_hmac("sha256", h1, bytes.fromhex(salt2), int(it2))
+            response = f"{salt2}${h2.hex()}"
+        else:
+            md5 = hashlib.md5(f"{challenge}-{pw}".encode("utf-16le")).hexdigest()
+            response = f"{challenge}-{md5}"
+        r = await self.http.post(
+            f"{self.web}/login_sid.lua", params={"version": "2"}, data={"username": user, "response": response}
+        )
+        sid = ET.fromstring(r.content).findtext("SID") or SID_NONE
+        if sid == SID_NONE:
+            raise FritzError("data.lua: Anmeldung fehlgeschlagen")
+        return sid
+
+    async def datalua(self, page: str) -> dict | None:
+        for attempt in range(2):
+            if not self.sid:
+                self.sid = await self.login()
+            r = await self.http.post(
+                f"{self.web}/data.lua", data={"xhr": "1", "sid": self.sid, "lang": "de", "page": page, "xhrId": "all"}
+            )
+            if r.status_code in (403, 303) or "login" in r.headers.get("content-type", "") or not r.text.strip().startswith("{"):
+                self.sid = None
+                continue
+            return r.json()
+        return None
+
+    # ---------------- Snapshot ----------------
+    async def snapshot(self) -> dict[str, Any]:
+        """Vollständiger Messpunkt. Rohdaten unter 'raw', normalisierte Werte als Top-Level-Keys."""
+        t0 = time.time()
+        raw: dict[str, Any] = {}
+        S = "urn:dslforum-org:service:"
+        raw["device"] = await self._try(S + "DeviceInfo:1", "GetInfo")
+        raw["dsl_info"] = await self._try(S + "WANDSLInterfaceConfig:1", "GetInfo")
+        raw["dsl_stats"] = await self._try(S + "WANDSLInterfaceConfig:1", "GetStatisticsTotal")
+        raw["dsl_link"] = await self._try(S + "WANDSLLinkConfig:1", "GetInfo")
+        raw["wan_common"] = await self._try(S + "WANCommonInterfaceConfig:1", "GetCommonLinkProperties")
+        raw["wan_bytes_rx"] = await self._try(S + "WANCommonInterfaceConfig:1", "GetTotalBytesReceived")
+        raw["wan_bytes_tx"] = await self._try(S + "WANCommonInterfaceConfig:1", "GetTotalBytesSent")
+        raw["ppp"] = await self._try(S + "WANPPPConnection:1", "GetInfo")
+        if not raw["ppp"]:
+            raw["ip"] = await self._try(S + "WANIPConnection:1", "GetInfo")
+        if not raw["device"] and not raw["dsl_info"]:
+            raise FritzError("FRITZ!Box antwortet nicht auf TR-064")
+
+        if self.s.use_datalua and time.time() >= self.datalua_retry_at:
+            try:
+                raw["datalua_dslStat"] = await self.datalua("dslStat")
+                raw["datalua_dslOv"] = await self.datalua("dslOv")
+                self.datalua_ok = True
+            except Exception as e:  # noqa: BLE001
+                log.warning("data.lua nicht verfügbar (%s) – nur TR-064, neuer Versuch in 10 min", e)
+                self.datalua_ok = False
+                self.sid = None
+                self.datalua_retry_at = time.time() + 600
+        snap = normalize(raw)
+        snap["ts"] = t0
+        snap["poll_ms"] = int((time.time() - t0) * 1000)
+        snap["raw"] = raw
+        return snap
+
+
+# ---------------- Normalisierung ----------------
+
+def _datalua_values(obj: Any) -> dict[str, tuple[Any, Any]]:
+    """Durchsucht data.lua-JSON nach Zeilen der Form {text/label: ..., ds: .., us: ..}."""
+    found: dict[str, tuple[Any, Any]] = {}
+
+    def walk(o: Any) -> None:
+        if isinstance(o, dict):
+            label = o.get("text") or o.get("label") or o.get("name") or o.get("title")
+            ds = o.get("ds", o.get("downstream", o.get("rx")))
+            us = o.get("us", o.get("upstream", o.get("tx")))
+            if isinstance(label, str) and (ds is not None or us is not None or "val" in o or "value" in o):
+                if ds is None and us is None:
+                    ds = o.get("val", o.get("value"))
+                found[label.strip().lower()] = (ds, us)
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(obj)
+    return found
+
+
+def _pick(vals: dict[str, tuple[Any, Any]], *needles: str, exclude: tuple[str, ...] = ()) -> tuple[Any, Any]:
+    for label, v in vals.items():
+        if all(n in label for n in needles) and not any(x in label for x in exclude):
+            return v
+    return (None, None)
+
+
+def normalize(raw: dict[str, Any]) -> dict[str, Any]:
+    dev, info, st = raw.get("device", {}), raw.get("dsl_info", {}), raw.get("dsl_stats", {})
+    link, common, ppp = raw.get("dsl_link", {}), raw.get("wan_common", {}), raw.get("ppp") or raw.get("ip") or {}
+
+    def tenth(v: Any) -> float | None:
+        n = _num(v)
+        return round(n / 10.0, 1) if n is not None else None
+
+    s: dict[str, Any] = {
+        "ok": 1,
+        "model": dev.get("NewModelName"),
+        "firmware": dev.get("NewSoftwareVersion"),
+        "serial": dev.get("NewSerialNumber"),
+        "box_uptime": _num(dev.get("NewUpTime")),
+        "dsl_status": info.get("NewStatus") or None,
+        "link_status": link.get("NewLinkStatus") or common.get("NewPhysicalLinkStatus") or None,
+        "conn_status": ppp.get("NewConnectionStatus") or None,
+        "ppp_uptime": _num(ppp.get("NewUptime")),
+        "last_conn_error": ppp.get("NewLastConnectionError") or None,
+        "ds_rate": _num(info.get("NewDownstreamCurrRate")),
+        "us_rate": _num(info.get("NewUpstreamCurrRate")),
+        "ds_max": _num(info.get("NewDownstreamMaxRate")),
+        "us_max": _num(info.get("NewUpstreamMaxRate")),
+        "ds_snr": tenth(info.get("NewDownstreamNoiseMargin")),
+        "us_snr": tenth(info.get("NewUpstreamNoiseMargin")),
+        "ds_att": tenth(info.get("NewDownstreamAttenuation")),
+        "us_att": tenth(info.get("NewUpstreamAttenuation")),
+        "ds_power": tenth(info.get("NewDownstreamPower")),
+        "us_power": tenth(info.get("NewUpstreamPower")),
+        "dslam_vendor": info.get("NewATURVendor") or None,
+        "line_mode": info.get("NewStandardUsed") or info.get("NewModulationType") or None,
+        "crc_ds": _num(st.get("NewCRCErrors")),
+        "crc_us": _num(st.get("NewATUCCRCErrors")),
+        "fec_ds": _num(st.get("NewFECErrors")),
+        "fec_us": _num(st.get("NewATUCFECErrors")),
+        "hec_ds": _num(st.get("NewHECErrors")),
+        "hec_us": _num(st.get("NewATUCHECErrors")),
+        "es": _num(st.get("NewErroredSecs")),
+        "ses": _num(st.get("NewSeverelyErroredSecs")),
+        "link_retrain": _num(st.get("NewLinkRetrain")),
+        "init_errors": _num(st.get("NewInitErrors")),
+        "loss_of_framing": _num(st.get("NewLossOfFraming")),
+        "bytes_rx": _num(raw.get("wan_bytes_rx", {}).get("NewTotalBytesReceived")),
+        "bytes_tx": _num(raw.get("wan_bytes_tx", {}).get("NewTotalBytesSent")),
+        "dsl_uptime": None,
+        "profile": None,
+        "vectoring": None,
+        "resyncs_box": None,
+    }
+
+    # data.lua ergänzt/überschreibt Werte, die TR-064 auf vielen FRITZ!OS-Versionen nicht (korrekt) liefert
+    vals = {}
+    for key in ("datalua_dslStat", "datalua_dslOv"):
+        if raw.get(key):
+            vals.update(_datalua_values(raw[key]))
+    if vals:
+        def setpair(kd: str, ku: str, *needles: str) -> None:
+            ds, us = _pick(vals, *needles)
+            if _num(ds) is not None:
+                s[kd] = _num(ds)
+            if ku and _num(us) is not None:
+                s[ku] = _num(us)
+
+        setpair("crc_ds", "crc_us", "crc")
+        setpair("fec_ds", "fec_us", "fec")
+        setpair("hec_ds", "hec_us", "hec")
+        es = _pick(vals, "errored seconds", exclude=("severely",))[0] or _pick(
+            vals, "fehlerhafte sekunden", exclude=("stark",)
+        )[0]
+        ses = _pick(vals, "severely")[0] or _pick(vals, "stark fehlerhafte")[0]
+        if _num(es) is not None:
+            s["es"] = _num(es)
+        if _num(ses) is not None:
+            s["ses"] = _num(ses)
+        res = _pick(vals, "resync")[0] or _pick(vals, "neusynchron")[0]
+        if _num(res) is not None:
+            s["resyncs_box"] = _num(res)
+        prof = _pick(vals, "profil")[0] or _pick(vals, "profile")[0]
+        if prof:
+            s["profile"] = str(prof)
+        vec = _pick(vals, "vectoring")[0]
+        if vec is not None:
+            s["vectoring"] = str(vec)
+        mode = _pick(vals, "dsl-standard")[0] or _pick(vals, "modulation")[0] or _pick(vals, "standard")[0]
+        if mode:
+            s["line_mode"] = str(mode)
+        up = _pick(vals, "verbindungsdauer")[0] or _pick(vals, "dsl-synchron")[0] or _pick(vals, "line uptime")[0]
+        if _num(up) is not None:
+            s["dsl_uptime"] = _num(up)
+
+    v = s["dslam_vendor"]
+    if v and re.fullmatch(r"(?:[0-9a-fA-F]{2}){2,8}", v):
+        txt = bytes.fromhex(v).decode("ascii", "ignore")
+        if txt.isprintable() and txt.strip():
+            s["dslam_vendor"] = txt.strip()
+
+    if s["dsl_status"] is None and s["ds_rate"] is None:
+        s["ok"] = 0
+    return s
