@@ -22,8 +22,10 @@ from .db import DB, SAMPLE_COLS
 from .fritz import normalize
 from .monitor import DSL_EVENTS, EVENT_TITLES, Monitor
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+for _noisy in ("httpx", "httpcore", "multipart", "python_multipart", "asyncio"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 log = logging.getLogger("app")
 
 
@@ -72,9 +74,10 @@ async def start_mock() -> None:
         t = seed_from
         while t < now - settings.poll_interval:
             sim.advance_to(t)
-            snap = normalize(sim.raw_snapshot())
+            raw = sim.raw_snapshot()
+            snap = normalize(raw)
             snap["ts"] = t
-            snap["raw"] = sim.raw_snapshot()
+            snap["raw"] = raw
             monitor.process(snap)
             t += settings.poll_interval
     sim.advance_to(now)
@@ -180,6 +183,12 @@ def index() -> FileResponse:
 @app.get("/healthz")
 def healthz() -> dict:
     return {"ok": True, **monitor.status()}
+
+
+@app.get("/api/debug/last-poll")
+def debug_last_poll() -> JSONResponse:
+    """Rohdaten der letzten Abfrage (alle TR-064-Antworten, data.lua-JSON, Sync-Bewertung) zur Fehlersuche."""
+    return JSONResponse(monitor.debug(), headers={"Content-Disposition": 'inline; filename="fritz-analyze-debug.json"'})
 
 
 # ---------------- API ----------------

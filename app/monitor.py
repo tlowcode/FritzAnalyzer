@@ -25,7 +25,11 @@ RAW_EVERY = 20
 
 
 def is_up(s: dict | None) -> bool:
-    return bool(s and s.get("ok") and str(s.get("dsl_status") or "").lower() == "up")
+    if not s or not s.get("ok"):
+        return False
+    if s.get("dsl_sync") in ("up", "down"):
+        return s["dsl_sync"] == "up"
+    return str(s.get("dsl_status") or "").lower() == "up"
 
 
 def brief(s: dict | None) -> dict | None:
@@ -41,6 +45,10 @@ class Monitor:
         self.db = db
         self.client = FritzClient(s)
         self.prev: dict | None = db.last_sample()
+        self.eff_up = is_up(self.prev)
+        self.last_up: dict | None = self.prev if self.eff_up else None
+        self.down_streak = 0
+        self.down_first: dict | None = None
         self.last_error: str | None = None
         self.last_poll: float | None = None
         self.n = 0
@@ -114,21 +122,44 @@ class Monitor:
                     snap["box_uptime"] < prev_ok["box_uptime"]:
                 self.db.update_event(eid, title="FRITZ!Box-Neustart / nicht erreichbar")
 
-        up, was_up = is_up(snap), is_up(prev_ok)
-
-        # DSL-Sync verloren / wiederhergestellt
-        if not up:
-            if not self.db.open_event("dsl_down"):
-                out.append(self._new("dsl_down", ts, snap, {
-                    "dsl_status": snap.get("dsl_status"), "before": brief(prev_ok),
-                    "last_up_ts": prev_ok["ts"] if was_up else None,
-                }))
+        was_up = self.eff_up and prev_ok is not None
+        reason = (snap.get("raw") or {}).get("sync_reason")
+        if snap.get("dsl_sync") == "unknown":
+            up = was_up
+            log.debug("DSL-Sync unklar (%s) – behalte vorherigen Zustand: %s", reason, "up" if up else "down")
         else:
+            up = is_up(snap)
+        self.eff_up = up
+        confirm = self.s.dsl_down_confirm
+        ref = prev_ok if was_up else None
+
+        # DSL-Sync verloren / wiederhergestellt – "verloren" erst nach `confirm` übereinstimmenden Abfragen
+        if not up:
+            self.down_streak += 1
+            if self.down_streak == 1:
+                self.down_first = snap
+            first = self.down_first or snap
+            if self.down_streak >= confirm:
+                if not self.db.open_event("dsl_down"):
+                    log.info("DSL-Sync verloren bestätigt (%d Abfragen): %s", self.down_streak, reason)
+                    out.append(self._new("dsl_down", first["ts"], first, {
+                        "dsl_status": snap.get("dsl_status"), "dsl_status_box": snap.get("dsl_status_box"),
+                        "sync_reason": reason, "confirmations": self.down_streak,
+                        "before": brief(self.last_up), "last_up_ts": self.last_up["ts"] if self.last_up else None,
+                    }))
+            else:
+                log.info("DSL meldet nicht synchron (%d/%d) – warte auf Bestätigung: %s", self.down_streak, confirm, reason)
+        else:
+            if 0 < self.down_streak < confirm:
+                log.info("Einzelne Down-Abfrage nicht bestätigt – kein DSL-Ausfall-Ereignis")
+                ref = self.last_up
+            self.down_streak, self.down_first = 0, None
             if eid := self._close("dsl_down", ts, snap, {"resynced_rates": [snap.get("ds_rate"), snap.get("us_rate")]}):
                 out.append(eid)
 
         # Resync zwischen zwei Abfragen (Status beide Male "Up")
-        if up and was_up:
+        if up and ref:
+            prev_ok = ref
             reasons = []
             for key, label in (("link_retrain", "LinkRetrain-Zähler"), ("resyncs_box", "Resync-Zähler")):
                 if snap.get(key) is not None and prev_ok.get(key) is not None and snap[key] > prev_ok[key]:
@@ -146,7 +177,14 @@ class Monitor:
                     "note": "Resync zwischen zwei Abfragen erkannt – genaue Dauer < Abfrageintervall",
                 }, status="closed", ts_end=ts))
 
-        # PPP-Verbindung
+        if up:
+            self.last_up = snap
+
+        # PPP-Verbindung (entfällt im Modembetrieb – die Einwahl macht dann der Router dahinter)
+        if self.client.modem_only:
+            if eid := self._close("ppp_down", ts, snap, {"note": "Modembetrieb erkannt – PPP wird nicht überwacht"}):
+                out.append(eid)
+            return out
         conn = str(snap.get("conn_status") or "")
         recent_dsl = any(
             e["type"] in DSL_EVENTS and (e["ts_end"] or ts) >= ts - 180
@@ -228,4 +266,12 @@ class Monitor:
 
     def status(self) -> dict[str, Any]:
         return {"last_poll": self.last_poll, "last_error": self.last_error,
-                "datalua": self.client.datalua_ok, "poll_interval": self.s.poll_interval}
+                "datalua": self.client.datalua_ok, "poll_interval": self.s.poll_interval,
+                "modem_only": self.client.modem_only, "dsl_up": self.eff_up,
+                "dsl_down_pending": self.down_streak if 0 < self.down_streak < self.s.dsl_down_confirm else 0}
+
+    def debug(self) -> dict[str, Any]:
+        c = self.client
+        return {"status": self.status(), "modem_only_setting": self.s.modem_only,
+                "dsl_down_confirm": self.s.dsl_down_confirm, "control_urls": c.control_urls,
+                "tr064_faults": c.faults, "last_poll": c.last_raw}

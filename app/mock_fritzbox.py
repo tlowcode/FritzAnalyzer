@@ -6,6 +6,8 @@ Steuerung:  POST /mock/resync            -> sofortiger Resync (~60 s Sync-Verlus
             POST /mock/outage?seconds=N  -> DSL für N Sekunden down
             POST /mock/deny?actions=DeviceInfo#GetInfo,...  -> diese Aktionen liefern HTTP 500 /
                  UPnPError 606 (fehlende Rechte); leer = zurücksetzen. Start-Vorgabe: MOCK_TR064_DENY
+            POST /mock/quirks?dsl_status=Initializing&modem_only=true  -> NewStatus trotz Sync /
+                 Modembetrieb (PPP/IP: UPnPError 401). Start-Vorgabe: MOCK_DSL_STATUS, MOCK_MODEM_ONLY
             GET  /mock/state
 """
 from __future__ import annotations
@@ -41,6 +43,10 @@ class LineSim:
         self.bytes_rx = 812_345_678_901.0
         self.bytes_tx = 98_765_432_101.0
         self.snr_ds, self.snr_us = 9.5, 8.5
+        # Nachstellen realer 7530-Eigenheiten: NewStatus trotz Sync z. B. "Initializing";
+        # Modembetrieb (Einwahl macht der Router dahinter) -> PPP/IP-Aktionen liefern UPnPError 401
+        self.status_quirk: str | None = os.getenv("MOCK_DSL_STATUS") or None
+        self.modem_only = os.getenv("MOCK_MODEM_ONLY", "").lower() in ("1", "true", "yes", "ja", "on")
         self._sync(initial=True)
 
     # ---- Leitungsmodell ----
@@ -117,7 +123,8 @@ class LineSim:
                     "NewSerialNumber": "MOCK7530000001", "NewSoftwareVersion": "164.07.57",
                     "NewHardwareVersion": "FRITZ!Box 7530", "NewUpTime": int(self.t - self.boot_t)}
         if svc == "WANDSLInterfaceConfig" and action == "GetInfo":
-            return {"NewEnable": 1, "NewStatus": "Up" if up else ("Initializing" if self.pending_sync else "NoSignal"),
+            status = (self.status_quirk or "Up") if up else ("Initializing" if self.pending_sync else "NoSignal")
+            return {"NewEnable": 1, "NewStatus": status,
                     "NewDataPath": "Fast", "NewUpstreamCurrRate": self.us_rate if up else 0,
                     "NewDownstreamCurrRate": self.ds_rate if up else 0,
                     "NewUpstreamMaxRate": int(self.us_rate * 1.08 + self.snr_us * 120) if up else 0,
@@ -147,6 +154,8 @@ class LineSim:
             return {"NewTotalBytesReceived": int(self.bytes_rx)}
         if svc == "WANCommonInterfaceConfig" and action == "GetTotalBytesSent":
             return {"NewTotalBytesSent": int(self.bytes_tx)}
+        if svc in ("WANPPPConnection", "WANIPConnection") and self.modem_only:
+            raise KeyError(f"{service}#{action}")
         if svc == "WANPPPConnection":
             return {"NewEnable": 1, "NewConnectionStatus": "Connected" if ppp_up else "Disconnected",
                     "NewUptime": int(self.t - self.ppp_t) if ppp_up else 0,
@@ -193,7 +202,7 @@ class LineSim:
             "wan_common": self.tr064(S + "WANCommonInterfaceConfig:1", "GetCommonLinkProperties"),
             "wan_bytes_rx": self.tr064(S + "WANCommonInterfaceConfig:1", "GetTotalBytesReceived"),
             "wan_bytes_tx": self.tr064(S + "WANCommonInterfaceConfig:1", "GetTotalBytesSent"),
-            "ppp": self.tr064(S + "WANPPPConnection:1", "GetInfo"),
+            "ppp": {} if self.modem_only else self.tr064(S + "WANPPPConnection:1", "GetInfo"),
             "datalua_dslStat": self.datalua("dslStat"),
             "datalua_dslOv": self.datalua("dslOv"),
         }
@@ -202,7 +211,7 @@ class LineSim:
 SERVICES = [
     ("DeviceInfo", "deviceinfo"), ("WANDSLInterfaceConfig", "wandslifconfig1"),
     ("WANDSLLinkConfig", "wandsllinkconfig1"), ("WANCommonInterfaceConfig", "wancommonifconfig1"),
-    ("WANPPPConnection", "wanpppconn1"),
+    ("WANPPPConnection", "wanpppconn1"), ("WANIPConnection", "wanipconnection1"),
 ]
 TR64DESC = (
     '<?xml version="1.0"?><root xmlns="urn:dslforum-org:device-1-0"><device>'
@@ -325,6 +334,13 @@ def create_app(sim: LineSim, user: str = "mock", password: str = "mock", deny: s
         denied.clear()
         denied.update(_parse_deny(actions))
         return {"ok": True, "denied": sorted(denied)}
+
+    @app.post("/mock/quirks")
+    def quirks(dsl_status: str = "", modem_only: bool | None = None) -> dict:
+        sim.status_quirk = dsl_status or None
+        if modem_only is not None:
+            sim.modem_only = modem_only
+        return {"ok": True, "dsl_status": sim.status_quirk, "modem_only": sim.modem_only}
 
     @app.get("/mock/state")
     def state() -> dict:

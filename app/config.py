@@ -25,6 +25,10 @@ class Settings:
     web_port: int = _int("FRITZ_WEB_PORT", 80)
     use_datalua: bool = _bool("FRITZ_USE_DATALUA", True)
     request_timeout: int = _int("FRITZ_TIMEOUT", 10)
+    # auto: erkennt Modem-/Bridge-Betrieb (Einwahl macht z. B. die UDM) und überspringt dann PPP/IP-Dienste
+    modem_only: str = os.getenv("MODEM_ONLY", "auto").strip().lower()
+    # DSL gilt erst nach so vielen aufeinanderfolgenden "down"-Abfragen als verloren
+    dsl_down_confirm: int = max(1, _int("DSL_DOWN_CONFIRM", 2))
 
     poll_interval: int = _int("POLL_INTERVAL", 30)
     db_path: str = os.getenv("DB_PATH", "/data/fritz-analyze.db")

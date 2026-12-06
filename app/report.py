@@ -11,7 +11,8 @@ from .db import DB
 from .monitor import EVENT_TITLES
 
 FIELDS = [
-    ("dsl_status", "DSL-Status", ""), ("conn_status", "Internet (PPP)", ""),
+    ("dsl_status", "DSL-Status", ""), ("dsl_status_box", "DSL-Status laut Box (TR-064)", ""),
+    ("conn_status", "Internet (PPP)", ""),
     ("ds_rate", "Sync-Rate ↓", "kbit/s"), ("us_rate", "Sync-Rate ↑", "kbit/s"),
     ("ds_max", "Max. erreichbar ↓", "kbit/s"), ("us_max", "Max. erreichbar ↑", "kbit/s"),
     ("ds_snr", "SNR-Marge ↓", "dB"), ("us_snr", "SNR-Marge ↑", "dB"),

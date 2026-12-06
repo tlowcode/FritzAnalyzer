@@ -106,6 +106,11 @@ class FritzClient:
         self.discovered = False
         self.faults: dict[str, str] = {}
         self._poll_faults: dict[str, str] = {}
+        self.modem_only: bool | None = {"true": True, "1": True, "yes": True, "ja": True, "on": True,
+                                        "false": False, "0": False, "no": False, "nein": False, "off": False
+                                        }.get(s.modem_only)
+        self.last_raw: dict[str, Any] | None = None
+        self.last_sync: str | None = None
 
     async def close(self) -> None:
         await self.http.aclose()
@@ -149,6 +154,8 @@ class FritzClient:
         )
         headers = {"Content-Type": 'text/xml; charset="utf-8"', "SOAPAction": f'"{service}#{action}"'}
         r = await self.http.post(self.base + url, content=body, headers=headers, auth=self.auth)
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("TR-064 %s#%s → HTTP %d: %s", service.rsplit(":", 2)[-2], action, r.status_code, r.text)
         if r.status_code == 401:
             raise FritzAuthError("TR-064: Anmeldung fehlgeschlagen (401) – Benutzer/Passwort prüfen")
         if r.status_code >= 400:
@@ -162,9 +169,9 @@ class FritzClient:
                     out[_strip_ns(c.tag)] = (c.text or "").strip()
         return out
 
-    async def _try(self, service: str, action: str) -> dict[str, str]:
+    async def _try(self, service: str, action: str, quiet: bool = False) -> dict[str, str]:
         """Einzelne Aktion; Fehler (außer 401) liefern {} statt die ganze Abfrage abzubrechen.
-        Fehler werden nur beim ersten Auftreten bzw. bei Änderung als Warnung geloggt."""
+        Fehler werden nur beim ersten Auftreten bzw. bei Änderung als Warnung geloggt (quiet: nur DEBUG)."""
         key = f"{service.rsplit(':', 2)[-2]}#{action}"
         try:
             out = await self.soap(service, action)
@@ -172,6 +179,9 @@ class FritzClient:
             raise
         except Exception as e:  # noqa: BLE001
             msg = str(e) or e.__class__.__name__
+            if quiet:
+                log.debug("%s (erwartet im Modembetrieb)", msg)
+                return {}
             self._poll_faults[key] = msg
             if self.faults.get(key) != msg:
                 log.warning("%s", msg if isinstance(e, Tr064Fault) else f"TR-064 {key} fehlgeschlagen: {msg}")
@@ -219,8 +229,36 @@ class FritzClient:
             if r.status_code in (403, 303) or "login" in r.headers.get("content-type", "") or not r.text.strip().startswith("{"):
                 self.sid = None
                 continue
+            if log.isEnabledFor(logging.DEBUG):
+                log.debug("data.lua %s: %s", page, r.text)
             return r.json()
         return None
+
+    async def _wan_connection(self, raw: dict[str, Any]) -> None:
+        """PPP/IP-Verbindungsdaten. Im Modem-/Bridge-Betrieb (Einwahl macht ein Router dahinter)
+        liefert die Box hier nichts Sinnvolles (z. B. UPnPError 401) – dann werden die Dienste übersprungen."""
+        S = "urn:dslforum-org:service:"
+        if self.modem_only:
+            return
+        probing = self.modem_only is None
+        raw["ppp"] = await self._try(S + "WANPPPConnection:1", "GetInfo", quiet=probing)
+        if not raw["ppp"]:
+            raw["ip"] = await self._try(S + "WANIPConnection:1", "GetInfo", quiet=probing)
+        if not probing:
+            return
+        conn = raw.get("ppp") or raw.get("ip") or {}
+        status = str(conn.get("NewConnectionStatus") or "").lower()
+        ctype = str(conn.get("NewConnectionType") or "").lower()
+        if not conn or status == "unconfigured" or "bridged" in ctype:
+            self.modem_only = True
+            log.info("Modembetrieb erkannt (keine PPP-/IP-Verbindung auf der FRITZ!Box: %s) – "
+                     "PPP/IP-Abfragen und PPP-Ereignisse entfallen. Erzwingen mit MODEM_ONLY=true/false.",
+                     status or "Dienst liefert keine Daten")
+            raw.pop("ppp", None)
+            raw.pop("ip", None)
+        else:
+            self.modem_only = False
+            log.info("Router-Betrieb erkannt (FRITZ!Box wählt sich selbst ein: %s)", conn.get("NewConnectionStatus"))
 
     # ---------------- Snapshot ----------------
     async def snapshot(self) -> dict[str, Any]:
@@ -236,11 +274,11 @@ class FritzClient:
         raw["wan_common"] = await self._try(S + "WANCommonInterfaceConfig:1", "GetCommonLinkProperties")
         raw["wan_bytes_rx"] = await self._try(S + "WANCommonInterfaceConfig:1", "GetTotalBytesReceived")
         raw["wan_bytes_tx"] = await self._try(S + "WANCommonInterfaceConfig:1", "GetTotalBytesSent")
-        raw["ppp"] = await self._try(S + "WANPPPConnection:1", "GetInfo")
-        if not raw["ppp"]:
-            raw["ip"] = await self._try(S + "WANIPConnection:1", "GetInfo")
+        await self._wan_connection(raw)
         if self._poll_faults:
             raw["tr064_errors"] = dict(self._poll_faults)
+        raw["modem_only"] = self.modem_only
+        self.last_raw = {"ts": t0, "raw": raw}
         if not raw["dsl_info"]:
             if self._poll_faults:
                 raise FritzError("TR-064 liefert keine DSL-Daten – " + "; ".join(self._poll_faults.values()))
@@ -260,6 +298,13 @@ class FritzClient:
         snap["ts"] = t0
         snap["poll_ms"] = int((time.time() - t0) * 1000)
         snap["raw"] = raw
+        reason = raw.get("sync_reason")
+        if snap["dsl_sync"] != self.last_sync:
+            log.info("DSL-Sync-Bewertung: %s (%s)", snap["dsl_sync"], reason)
+            self.last_sync = snap["dsl_sync"]
+        else:
+            log.debug("DSL-Sync-Bewertung: %s (%s)", snap["dsl_sync"], reason)
+        self.last_raw = {"ts": t0, "raw": raw, "normalized": {k: v for k, v in snap.items() if k != "raw"}}
         return snap
 
 
@@ -393,4 +438,54 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
 
     if s["dsl_status"] is None and s["ds_rate"] is None:
         s["ok"] = 0
+    dl_rate = _num((_pick(vals, "aktuelle datenrate")[0] or _pick(vals, "current data rate")[0]) if vals else None)
+    sync, reason = derive_sync(
+        info.get("NewStatus"), s["ds_rate"], link.get("NewLinkStatus"), common.get("NewPhysicalLinkStatus"),
+        s["dsl_uptime"], dl_rate,
+    )
+    raw["sync_reason"] = reason
+    s["dsl_sync"] = sync
+    s["dsl_status_box"] = s["dsl_status"]
+    if sync == "up":
+        s["dsl_status"] = "Up"
+    elif sync == "down" and str(s["dsl_status"] or "").lower() == "up":
+        s["dsl_status"] = "Down"
     return s
+
+
+DSL_DOWN_STATES = ("nosignal", "down", "error", "disabled", "nolink")
+
+
+def derive_sync(status: Any, ds_rate: float | None, link: Any, phys: Any,
+                dl_uptime: float | None, dl_rate: float | None) -> tuple[str, str]:
+    """DSL-Synchronisation aus mehreren Quellen: 'up', 'down' oder 'unknown' (widersprüchlich) + Begründung.
+
+    WANDSLInterfaceConfig.NewStatus ist auf manchen FRITZ!OS-Versionen bzw. im Modembetrieb unzuverlässig
+    (z. B. dauerhaft "Initializing" trotz Sync). Deshalb zählen Rate > 0, WANDSLLinkConfig.NewLinkStatus,
+    WANCommonInterfaceConfig.NewPhysicalLinkStatus und data.lua (Verbindungsdauer/Datenrate) mit."""
+    st = str(status or "").strip().lower()
+    signals = {
+        "NewStatus": status, "Rate↓": ds_rate, "LinkStatus": link, "PhysicalLinkStatus": phys,
+        "data.lua-Dauer": dl_uptime, "data.lua-Rate": dl_rate,
+    }
+    desc = ", ".join(f"{k}={v}" for k, v in signals.items() if v not in (None, ""))
+    ups, downs = [], []
+    for name, val in (("LinkStatus", link), ("PhysicalLinkStatus", phys)):
+        v = str(val or "").strip().lower()
+        if v == "up":
+            ups.append(name)
+        elif v in DSL_DOWN_STATES:
+            downs.append(name)
+    for name, val in (("data.lua-Dauer", dl_uptime), ("data.lua-Rate", dl_rate)):
+        if val is not None:
+            (ups if val > 0 else downs).append(name)
+    rate_up = ds_rate is not None and ds_rate > 0
+    if st == "up" and rate_up:
+        return "up", f"NewStatus=Up und Rate>0 ({desc})"
+    if st == "up" and ds_rate is None and not downs:
+        return "up", f"NewStatus=Up, keine Rate geliefert ({desc})"
+    if rate_up and (ups or not downs) and st not in DSL_DOWN_STATES:
+        return "up", f"Rate>0{', bestätigt durch ' + '/'.join(ups) if ups else ''}; NewStatus={status} ignoriert ({desc})"
+    if not rate_up and not ups and (st != "up"):
+        return "down", f"keine Rate und kein Up-Signal ({desc})"
+    return "unknown", f"widersprüchlich ({desc})"

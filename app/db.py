@@ -15,7 +15,7 @@ COUNTERS = ["crc_ds", "crc_us", "fec_ds", "fec_us", "hec_ds", "hec_us", "es", "s
             "init_errors", "loss_of_framing", "resyncs_box", "bytes_rx", "bytes_tx"]
 DELTAS = [c + "_d" for c in COUNTERS]
 TEXTS = ["dsl_status", "link_status", "conn_status", "last_conn_error", "model", "firmware", "serial",
-         "dslam_vendor", "line_mode", "profile", "vectoring"]
+         "dslam_vendor", "line_mode", "profile", "vectoring", "dsl_sync", "dsl_status_box"]
 SAMPLE_COLS = ["ts", "ok", "poll_ms"] + GAUGES + COUNTERS + DELTAS + TEXTS
 
 SCHEMA = f"""
@@ -52,6 +52,11 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(samples)")}
+        for c in SAMPLE_COLS:
+            if c not in have:
+                self.conn.execute(f"ALTER TABLE samples ADD COLUMN {c} {'TEXT' if c in TEXTS else 'REAL'}")
+        self.conn.commit()
         self.lock = threading.Lock()
 
     # ---------- samples ----------

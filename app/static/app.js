@@ -129,10 +129,13 @@ async function loadStatus() {
   $("lastPoll").textContent = st.monitor.last_poll ? `Letzte Abfrage ${new Date(st.monitor.last_poll * 1000).toLocaleTimeString("de-DE")}` : "";
 
   const pill = $("statusPill");
-  const dslUp = String(c.dsl_status || "").toLowerCase() === "up" && last.ok;
+  const modem = !!st.monitor.modem_only;
+  const dslUp = (st.monitor.dsl_up ?? String(c.dsl_status || "").toLowerCase() === "up") && !!last.ok;
   const pppUp = String(c.conn_status || "").toLowerCase() === "connected";
   if (!last.ok) { pill.className = "pill bad"; pill.textContent = "FRITZ!Box nicht erreichbar"; }
-  else if (!dslUp) { pill.className = "pill bad"; pill.textContent = `DSL ${c.dsl_status || "down"}`; }
+  else if (!dslUp) { pill.className = "pill bad"; pill.textContent = `DSL ${c.dsl_status_box || c.dsl_status || "down"}`; }
+  else if (st.monitor.dsl_down_pending) { pill.className = "pill warn"; pill.textContent = "DSL synchron? (wird geprüft)"; }
+  else if (modem) { pill.className = "pill ok"; pill.textContent = "DSL synchron · Modembetrieb"; }
   else if (!pppUp) { pill.className = "pill warn"; pill.textContent = "DSL synchron · Internet getrennt"; }
   else { pill.className = "pill ok"; pill.textContent = "DSL synchron · online"; }
 
@@ -145,7 +148,8 @@ async function loadStatus() {
   } else alert.classList.add("hidden");
 
   const s24 = st.stats_24h;
-  $("cConn").innerHTML = `<span class="${dslUp ? "good" : "bad"}">${esc(c.dsl_status || "–")}</span> <small>/ ${esc(c.conn_status || "–")}</small>`;
+  const boxSt = c.dsl_status_box && c.dsl_status_box !== c.dsl_status ? ` <small title="Status laut FRITZ!Box (TR-064 NewStatus)">(Box: ${esc(c.dsl_status_box)})</small>` : "";
+  $("cConn").innerHTML = `<span class="${dslUp ? "good" : "bad"}">${esc(dslUp ? "Up" : c.dsl_status || "–")}</span>${boxSt} <small>/ ${esc(modem ? "Modem" : c.conn_status || "–")}</small>`;
   $("cConnSub").textContent = [c.line_mode, c.profile, c.vectoring ? `Vect. ${c.vectoring}` : null, c.dslam_vendor ? `DSLAM ${c.dslam_vendor}` : null].filter(Boolean).join(" · ") || "–";
   $("cRate").innerHTML = `${mbit(c.ds_rate)} <small>/</small> ${mbit(c.us_rate)} <small>Mbit/s</small>`;
   $("cRateSub").textContent = `Max. erreichbar ${mbit(c.ds_max)} / ${mbit(c.us_max)} Mbit/s`;
@@ -162,7 +166,7 @@ async function loadStatus() {
   $("cResSub").textContent = `Webhooks ${n(s24.webhooks)} · LinkRetrain gesamt ${n(c.link_retrain)}`;
   const syncDur = c.dsl_uptime ?? (st.sync_since_detected ? st.now - st.sync_since_detected : null);
   $("cUp").textContent = dslUp ? dur(syncDur) : "–";
-  $("cUpSub").textContent = `PPP ${dur(c.ppp_uptime)} · Box ${dur(c.box_uptime)}`;
+  $("cUpSub").textContent = modem ? `Box ${dur(c.box_uptime)}` : `PPP ${dur(c.ppp_uptime)} · Box ${dur(c.box_uptime)}`;
 
   const base = `${location.origin}/api/webhook/outage?token=<WEBHOOK_TOKEN>`;
   $("hookUrl").textContent = `${base}\n${location.origin}/api/webhook/recovery?token=<WEBHOOK_TOKEN>   (optional: Wiederherstellung)`;

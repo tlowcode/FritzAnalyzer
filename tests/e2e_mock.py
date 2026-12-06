@@ -126,6 +126,11 @@ def main() -> int:
         httpx.post(f"http://127.0.0.1:{mock_port}/mock/deny")
         print("✓ UPnPError 606 bei DeviceInfo#GetInfo bricht die Abfrage nicht ab")
 
+        dbg = c.get("/api/debug/last-poll").json()
+        assert dbg["last_poll"]["raw"]["dsl_info"] and dbg["last_poll"]["raw"]["sync_reason"], dbg
+        assert dbg["status"]["modem_only"] is False
+        print("✓ Debug-Endpunkt liefert Rohdaten und Sync-Bewertung")
+
         m = c.post("/api/events/manual", json={"note": "test"}).json()
         assert m["type"] == "manual"
         print("✓ Manueller Snapshot")

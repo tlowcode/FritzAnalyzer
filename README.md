@@ -228,6 +228,8 @@ Messwerttabelle. Diagramme sind als SVG eingebettet – der Bericht braucht kein
 | `FRITZ_USE_DATALUA` | `true` | Zusatzwerte über die Weboberfläche lesen |
 | `FRITZ_WEB_PORT` | `80` | Port der Weboberfläche |
 | `FRITZ_TIMEOUT` | `10` | Timeout je Anfrage (s) |
+| `MODEM_ONLY` | `auto` | `auto`: erkennt Modem-/Bridge-Betrieb (Einwahl macht z. B. die UDM) und überspringt dann PPP/IP-Abfragen und PPP-Ereignisse ohne Warnung; `true`/`false` erzwingt |
+| `DSL_DOWN_CONFIRM` | `2` | DSL-Ausfall erst nach so vielen aufeinanderfolgenden „nicht synchron“-Abfragen melden |
 | `POLL_INTERVAL` | `30` | Abfrageintervall (s) |
 | `RETENTION_DAYS` | `400` | Messwerte älter als X Tage löschen (Ereignisse bleiben) |
 | `WEBHOOK_TOKEN` | – | Token für die Webhooks (Pflicht, sonst deaktiviert) |
@@ -239,7 +241,8 @@ Messwerttabelle. Diagramme sind als SVG eingebettet – der Bericht braucht kein
 | `FRITZ_MOCK` | `false` | Mock-FRITZ!Box verwenden |
 | `MOCK_SEED_HOURS` | `48` | Mock: Stunden an Verlaufsdaten beim ersten Start |
 | `MOCK_RESYNC_PER_DAY` | `3` | Mock: mittlere Resync-Häufigkeit |
-| `LOG_LEVEL` | `INFO` | Log-Level |
+| `LOG_LEVEL` | `INFO` | Log-Level; `DEBUG` loggt jede TR-064-Rohantwort, das data.lua-JSON und die Sync-Bewertung |
+| `MOCK_DSL_STATUS` / `MOCK_MODEM_ONLY` | – / `false` | Mock: `NewStatus` trotz Sync (z. B. `Initializing`) / Modembetrieb (PPP/IP: UPnPError 401) |
 
 ## API
 
@@ -292,6 +295,19 @@ und steuern: `POST /mock/resync`, `POST /mock/outage?seconds=120`, `POST /mock/d
   `WANPPPConnection` bei Betrieb an externem Modem – dann wird `WANIPConnection` genutzt), `501`
   Aktion fehlgeschlagen, `820` interner Fehler der Box. Nachstellen im Mock: `MOCK_TR064_DENY=DeviceInfo#GetInfo`
   oder `POST /mock/deny?actions=DeviceInfo%23GetInfo`.
+- **„DSL-Synchronisation verloren“, obwohl die FRITZ!Box synchron ist / Status „Initializing“** –
+  `WANDSLInterfaceConfig.NewStatus` ist auf manchen FRITZ!OS-Versionen bzw. im Modembetrieb unzuverlässig.
+  Der Sync wird deshalb aus mehreren Quellen bewertet (Status, Sync-Rate > 0, `WANDSLLinkConfig.LinkStatus`,
+  `WANCommonInterfaceConfig.PhysicalLinkStatus`, data.lua-Verbindungsdauer/-Rate); widersprüchliche Werte
+  ändern den Zustand nicht, und ein Ausfall wird erst nach `DSL_DOWN_CONFIRM` Abfragen gemeldet. Der
+  Box-Rohwert steht im Dashboard als „(Box: …)“ und in Berichten als „DSL-Status laut Box“.
+- **„WANPPPConnection#GetInfo: … UPnPError 401 Invalid Action“** – die Box wählt sich nicht selbst ein
+  (Modem-/Bridge-Betrieb, Einwahl z. B. auf der UDM). Mit `MODEM_ONLY=auto` wird das erkannt und still
+  übersprungen; PPP-Ereignisse entfallen dann.
+- **Fehlersuche mit Rohdaten** – `LOG_LEVEL=DEBUG` setzen und Container neu starten: jede TR-064-Antwort
+  (`TR-064 Dienst#Aktion → HTTP …`), das data.lua-JSON (`data.lua dslStat: …`) und die Bewertung
+  (`DSL-Sync-Bewertung: up (…)`) erscheinen im Log. Die letzte Abfrage komplett als JSON:
+  `http://<docker-host>:8000/api/debug/last-poll` (Link im Seitenfuß).
 - **„FRITZ!Box antwortet nicht auf TR-064“** – „Zugriff für Anwendungen zulassen“ aktiv? Port 49000 vom
   Docker-Host erreichbar (`curl http://192.168.178.1:49000/tr64desc.xml`)?
 - **„Invalid HTTP request received.“ / „Ungültige HTTP-Anfrage(n) auf Port 8000“** – auf dem Port kam
