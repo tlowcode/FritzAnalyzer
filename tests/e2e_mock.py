@@ -117,6 +117,15 @@ def main() -> int:
         assert c.get(f"/api/events/{wid}/export.json").status_code == 200
         print(f"✓ Exporte: events.json ({len(js['events'])}), events.csv ({len(rows) - 1}), samples.csv ({len(srows) - 1})")
 
+        httpx.post(f"http://127.0.0.1:{mock_port}/mock/deny", params={"actions": "DeviceInfo#GetInfo"})
+        n0 = c.get("/healthz").json()["last_poll"]
+        wait_for(lambda: c.get("/healthz").json()["last_poll"] > n0 + 2, 20, "Abfrage mit gesperrtem DeviceInfo")
+        h = c.get("/healthz").json()
+        assert h["last_error"] is None, h
+        assert c.get("/api/status").json()["current"]["dsl_status"] == "Up"
+        httpx.post(f"http://127.0.0.1:{mock_port}/mock/deny")
+        print("✓ UPnPError 606 bei DeviceInfo#GetInfo bricht die Abfrage nicht ab")
+
         m = c.post("/api/events/manual", json={"note": "test"}).json()
         assert m["type"] == "manual"
         print("✓ Manueller Snapshot")

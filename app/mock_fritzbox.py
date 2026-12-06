@@ -4,6 +4,8 @@ TR-064 (SOAP + Digest-Auth), login_sid.lua (PBKDF2) und data.lua wie das Origina
 Eigenständig startbar:  python -m app.mock_fritzbox  (Port 49999, Benutzer/Passwort: mock/mock)
 Steuerung:  POST /mock/resync            -> sofortiger Resync (~60 s Sync-Verlust)
             POST /mock/outage?seconds=N  -> DSL für N Sekunden down
+            POST /mock/deny?actions=DeviceInfo#GetInfo,...  -> diese Aktionen liefern HTTP 500 /
+                 UPnPError 606 (fehlende Rechte); leer = zurücksetzen. Start-Vorgabe: MOCK_TR064_DENY
             GET  /mock/state
 """
 from __future__ import annotations
@@ -216,11 +218,28 @@ TR64DESC = (
 )
 
 
-def create_app(sim: LineSim, user: str = "mock", password: str = "mock") -> FastAPI:
+def soap_fault(code: int, description: str) -> Response:
+    xml = ('<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+           's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><s:Fault>'
+           "<faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>"
+           '<UPnPError xmlns="urn:dslforum-org:control-1-0">'
+           f"<errorCode>{code}</errorCode><errorDescription>{description}</errorDescription>"
+           "</UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+    return Response(xml, status_code=500, media_type='text/xml; charset="utf-8"')
+
+
+def _parse_deny(spec: str) -> set[str]:
+    return {x.strip() for x in spec.split(",") if x.strip()}
+
+
+def create_app(sim: LineSim, user: str = "mock", password: str = "mock", deny: str | None = None) -> FastAPI:
+    """deny: kommaseparierte Liste "Dienst#Aktion" (z. B. "DeviceInfo#GetInfo"), die wie bei einem
+    FRITZ!Box-Benutzer ohne ausreichende Rechte mit HTTP 500 / UPnPError 606 antworten."""
     app = FastAPI(title="Mock FRITZ!Box 7530")
     realm = "F!Box SOAP-Auth"
     nonces: set[str] = set()
     sids: set[str] = set()
+    denied = _parse_deny(os.getenv("MOCK_TR064_DENY", "") if deny is None else deny)
     salt1, salt2, it1, it2 = secrets.token_hex(16), secrets.token_hex(16), 1000, 100
 
     def sync() -> None:
@@ -254,10 +273,13 @@ def create_app(sim: LineSim, user: str = "mock", password: str = "mock") -> Fast
                 "WWW-Authenticate": f'Digest realm="{realm}", nonce="{nonce}", algorithm=MD5, qop="auth"'})
         sync()
         service, _, action = req.headers.get("soapaction", "").strip('"').partition("#")
+        svc = service.rsplit(":", 2)[-2] if service.count(":") >= 2 else service
+        if f"{svc}#{action}" in denied or svc in denied:
+            return soap_fault(606, "Action Not Authorized")
         try:
             vals = sim.tr064(service, action)
         except KeyError:
-            return Response(status_code=500, content="<s:Fault>UPnPError 401 Invalid Action</s:Fault>")
+            return soap_fault(401, "Invalid Action")
         body = "".join(f"<{k}>{v}</{k}>" for k, v in vals.items())
         xml = ('<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'
                f'<u:{action}Response xmlns:u="{service}">{body}</u:{action}Response></s:Body></s:Envelope>')
@@ -297,6 +319,12 @@ def create_app(sim: LineSim, user: str = "mock", password: str = "mock") -> Fast
         sync()
         sim._drop(seconds)
         return {"ok": True, "down_until": sim.down_until}
+
+    @app.post("/mock/deny")
+    def set_deny(actions: str = "") -> dict:
+        denied.clear()
+        denied.update(_parse_deny(actions))
+        return {"ok": True, "denied": sorted(denied)}
 
     @app.get("/mock/state")
     def state() -> dict:

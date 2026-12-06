@@ -268,6 +268,7 @@ im Container (Umgebungsvariable) gehalten.
 ```bash
 pip install -r requirements.txt
 python tests/e2e_mock.py
+python tests/test_tr064_faults.py   # oder: python -m pytest tests/
 ```
 
 Der End-to-End-Test startet Fritz!Analyze mit Mock-FRITZ!Box, prüft TR-064 (Digest-Auth), data.lua-Login
@@ -275,14 +276,29 @@ Der End-to-End-Test startet Fritz!Analyze mit Mock-FRITZ!Box, prüft TR-064 (Dig
 Ausfallerkennung, Berichte und alle Exporte. Im Container: `docker compose run --rm --no-deps fritz-analyze python tests/e2e_mock.py`.
 
 Die Mock-Box lässt sich auch einzeln starten (`python -m app.mock_fritzbox`, Port 49999, `mock`/`mock`)
-und steuern: `POST /mock/resync`, `POST /mock/outage?seconds=120`, `GET /mock/state`.
+und steuern: `POST /mock/resync`, `POST /mock/outage?seconds=120`, `POST /mock/deny?actions=…`
+(TR-064-Aktionen mit UPnPError 606 ablehnen), `GET /mock/state`.
 
 ## Fehlersuche
 
 - **„TR-064: Anmeldung fehlgeschlagen (401)“** – Benutzer/Passwort prüfen; Benutzer braucht das Recht
   „FRITZ!Box Einstellungen“.
+- **„TR-064 DeviceInfo#GetInfo: HTTP 500 (UPnPError 606 Action Not Authorized …)“** – Anmeldung ok, aber
+  dem Benutzer fehlt das Recht **„FRITZ!Box Einstellungen“** (*System → FRITZ!Box-Benutzer → Benutzer
+  bearbeiten*). Jede TR-064-Aktion wird einzeln abgefragt: ein fehlschlagender Dienst wird einmalig
+  mit UPnP-Fehlercode geloggt (und unter `raw.tr064_errors` gespeichert), die übrigen Werte werden
+  weiter erfasst. Nur wenn `WANDSLInterfaceConfig#GetInfo` fehlschlägt, gilt die Abfrage als
+  fehlgeschlagen. Weitere Codes: `401` Aktion nicht unterstützt (FRITZ!OS/Betriebsmodus, z. B.
+  `WANPPPConnection` bei Betrieb an externem Modem – dann wird `WANIPConnection` genutzt), `501`
+  Aktion fehlgeschlagen, `820` interner Fehler der Box. Nachstellen im Mock: `MOCK_TR064_DENY=DeviceInfo#GetInfo`
+  oder `POST /mock/deny?actions=DeviceInfo%23GetInfo`.
 - **„FRITZ!Box antwortet nicht auf TR-064“** – „Zugriff für Anwendungen zulassen“ aktiv? Port 49000 vom
   Docker-Host erreichbar (`curl http://192.168.178.1:49000/tr64desc.xml`)?
+- **„Invalid HTTP request received.“ / „Ungültige HTTP-Anfrage(n) auf Port 8000“** – auf dem Port kam
+  etwas an, das kein HTTP ist: fast immer ein `https://`-Aufruf (Browser mit automatischem HTTPS-Upgrade,
+  Lesezeichen oder UniFi-Webhook mit `https://`) oder ein Port-Scan. Fritz!Analyze spricht nur
+  `http://` – URLs prüfen; für HTTPS einen Reverse-Proxy davorschalten. Die Meldung ist harmlos und wird
+  höchstens alle 10 Minuten (mit Zähler) geloggt.
 - **CRC/ES/Profil fehlen** – data.lua-Login prüfen (Log-Meldung „data.lua nicht verfügbar“).
 - **Webhook kommt nicht an** – LAN-IP statt Hostname verwenden, Firewall/VLAN-Regeln der UDM prüfen,
   Log mit `docker compose logs -f`.

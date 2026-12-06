@@ -25,6 +25,33 @@ from .monitor import DSL_EVENTS, EVENT_TITLES, Monitor
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("app")
+
+
+class InvalidHttpFilter(logging.Filter):
+    """uvicorn meldet nicht-HTTP-Daten auf dem Port (fast immer HTTPS-Aufrufe, z. B. Browser mit
+    HTTPS-Upgrade oder ein Webhook mit https://, oder Port-Scans) als „Invalid HTTP request received.“
+    Diese Meldung wird mit Hinweis höchstens alle 10 Minuten (mit Zähler) ausgegeben."""
+
+    def __init__(self, interval: float = 600):
+        super().__init__()
+        self.interval, self.last, self.count = interval, 0.0, 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not str(record.msg).startswith("Invalid HTTP request"):
+            return True
+        self.count += 1
+        now = time.time()
+        if now - self.last < self.interval:
+            return False
+        record.msg = (f"Ungültige HTTP-Anfrage(n) auf Port {settings.listen_port} ({self.count}× seit letzter Meldung) – "
+                      "meist ein https://-Aufruf (Browser-HTTPS-Upgrade, Webhook-URL) oder Port-Scan. "
+                      "Fritz!Analyze spricht nur http://; für HTTPS einen Reverse-Proxy davorschalten.")
+        record.args = ()
+        self.last, self.count = now, 0
+        return True
+
+
+logging.getLogger("uvicorn.error").addFilter(InvalidHttpFilter())
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 
 db = DB(settings.db_path)

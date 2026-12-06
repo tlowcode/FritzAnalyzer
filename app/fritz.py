@@ -30,6 +30,54 @@ class FritzError(Exception):
     pass
 
 
+class FritzAuthError(FritzError):
+    """401: falsche Zugangsdaten – betrifft alle Aktionen, daher Abbruch der Abfrage."""
+
+
+UPNP_ERROR_HINTS = {
+    "401": "Aktion wird von dieser FRITZ!Box/FRITZ!OS nicht unterstützt",
+    "402": "ungültige Argumente",
+    "501": "Aktion fehlgeschlagen (Dienst im aktuellen Betriebsmodus nicht aktiv?)",
+    "606": "keine Berechtigung – Benutzer braucht das Recht „FRITZ!Box Einstellungen“",
+    "714": "kein Eintrag vorhanden",
+    "820": "interner Fehler der FRITZ!Box",
+}
+
+
+class Tr064Fault(FritzError):
+    """SOAP-Fault (meist HTTP 500) einer einzelnen TR-064-Aktion."""
+
+    def __init__(self, service: str, action: str, status: int, code: str | None, description: str | None):
+        self.service, self.action, self.status = service, action, status
+        self.code, self.description = code, description
+        svc = service.rsplit(":", 2)[-2] if service.count(":") >= 2 else service
+        self.key = f"{svc}#{action}"
+        detail = f"UPnPError {code} {description or ''}".strip() if code else "kein UPnP-Fehlercode"
+        hint = UPNP_ERROR_HINTS.get(code or "")
+        super().__init__(f"TR-064 {self.key}: HTTP {status} ({detail}{' – ' + hint if hint else ''})")
+
+
+def parse_soap_fault(content: bytes) -> tuple[str | None, str | None]:
+    """errorCode/errorDescription aus einem UPnP-SOAP-Fault; (None, None) wenn nicht lesbar."""
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        text = content.decode("utf-8", "replace")
+        m = re.search(r"errorCode>\s*(\d+)", text) or re.search(r"UPnPError\s+(\d+)", text)
+        d = re.search(r"errorDescription>([^<]*)<", text)
+        return (m.group(1) if m else None, d.group(1).strip() if d else None)
+    code = desc = None
+    for el in root.iter():
+        tag = _strip_ns(el.tag)
+        if tag == "errorCode":
+            code = (el.text or "").strip() or None
+        elif tag == "errorDescription":
+            desc = (el.text or "").strip() or None
+        elif tag == "faultstring" and desc is None and (el.text or "").strip() not in ("", "UPnPError"):
+            desc = el.text.strip()
+    return code, desc
+
+
 def _strip_ns(tag: str) -> str:
     return tag.split("}", 1)[-1]
 
@@ -55,6 +103,9 @@ class FritzClient:
         self.sid: str | None = None
         self.datalua_ok: bool | None = None
         self.datalua_retry_at = 0.0
+        self.discovered = False
+        self.faults: dict[str, str] = {}
+        self._poll_faults: dict[str, str] = {}
 
     async def close(self) -> None:
         await self.http.aclose()
@@ -73,7 +124,10 @@ class FritzClient:
                 if fields.get("serviceType") and fields.get("controlURL"):
                     urls.setdefault(fields["serviceType"], fields["controlURL"])
             self.control_urls = urls
-            log.info("TR-064: %d Dienste gefunden", len(urls))
+            self.discovered = bool(urls)
+            wanted = [s.rsplit(":", 2)[-2] for s in DEFAULT_CONTROL_URLS]
+            have = [s for s in wanted if any(f":{s}:" in k for k in urls)]
+            log.info("TR-064: %d Dienste gefunden (genutzt: %s)", len(urls), ", ".join(have) or "keine")
         except Exception as e:  # noqa: BLE001
             log.warning("TR-064 Discovery fehlgeschlagen (%s), nutze Standard-URLs", e)
             self.control_urls = {}
@@ -81,7 +135,9 @@ class FritzClient:
     async def soap(self, service: str, action: str, **args: Any) -> dict[str, str]:
         if not self.control_urls:
             await self.discover()
-        url = self.control_urls.get(service) or DEFAULT_CONTROL_URLS.get(service)
+        url = self.control_urls.get(service)
+        if not url and not self.discovered:
+            url = DEFAULT_CONTROL_URLS.get(service)
         if not url:
             raise FritzError(f"Dienst {service} nicht verfügbar")
         arg_xml = "".join(f"<{k}>{v}</{k}>" for k, v in args.items())
@@ -94,9 +150,10 @@ class FritzClient:
         headers = {"Content-Type": 'text/xml; charset="utf-8"', "SOAPAction": f'"{service}#{action}"'}
         r = await self.http.post(self.base + url, content=body, headers=headers, auth=self.auth)
         if r.status_code == 401:
-            raise FritzError("TR-064: Anmeldung fehlgeschlagen (401) – Benutzer/Passwort prüfen")
+            raise FritzAuthError("TR-064: Anmeldung fehlgeschlagen (401) – Benutzer/Passwort prüfen")
         if r.status_code >= 400:
-            raise FritzError(f"TR-064 {action}: HTTP {r.status_code}")
+            code, desc = parse_soap_fault(r.content)
+            raise Tr064Fault(service, action, r.status_code, code, desc)
         root = ET.fromstring(r.content)
         out: dict[str, str] = {}
         for el in root.iter():
@@ -106,13 +163,25 @@ class FritzClient:
         return out
 
     async def _try(self, service: str, action: str) -> dict[str, str]:
+        """Einzelne Aktion; Fehler (außer 401) liefern {} statt die ganze Abfrage abzubrechen.
+        Fehler werden nur beim ersten Auftreten bzw. bei Änderung als Warnung geloggt."""
+        key = f"{service.rsplit(':', 2)[-2]}#{action}"
         try:
-            return await self.soap(service, action)
-        except FritzError:
+            out = await self.soap(service, action)
+        except FritzAuthError:
             raise
         except Exception as e:  # noqa: BLE001
-            log.debug("%s#%s fehlgeschlagen: %s", service, action, e)
+            msg = str(e) or e.__class__.__name__
+            self._poll_faults[key] = msg
+            if self.faults.get(key) != msg:
+                log.warning("%s", msg if isinstance(e, Tr064Fault) else f"TR-064 {key} fehlgeschlagen: {msg}")
+            else:
+                log.debug("%s", msg)
+            self.faults[key] = msg
             return {}
+        if self.faults.pop(key, None):
+            log.info("TR-064 %s funktioniert wieder", key)
+        return out
 
     # ---------------- data.lua ----------------
     async def login(self) -> str:
@@ -158,6 +227,7 @@ class FritzClient:
         """Vollständiger Messpunkt. Rohdaten unter 'raw', normalisierte Werte als Top-Level-Keys."""
         t0 = time.time()
         raw: dict[str, Any] = {}
+        self._poll_faults = {}
         S = "urn:dslforum-org:service:"
         raw["device"] = await self._try(S + "DeviceInfo:1", "GetInfo")
         raw["dsl_info"] = await self._try(S + "WANDSLInterfaceConfig:1", "GetInfo")
@@ -169,7 +239,11 @@ class FritzClient:
         raw["ppp"] = await self._try(S + "WANPPPConnection:1", "GetInfo")
         if not raw["ppp"]:
             raw["ip"] = await self._try(S + "WANIPConnection:1", "GetInfo")
-        if not raw["device"] and not raw["dsl_info"]:
+        if self._poll_faults:
+            raw["tr064_errors"] = dict(self._poll_faults)
+        if not raw["dsl_info"]:
+            if self._poll_faults:
+                raise FritzError("TR-064 liefert keine DSL-Daten – " + "; ".join(self._poll_faults.values()))
             raise FritzError("FRITZ!Box antwortet nicht auf TR-064")
 
         if self.s.use_datalua and time.time() >= self.datalua_retry_at:
