@@ -21,23 +21,50 @@ Ausfallprotokoll für den Nachweis gegenüber dem Provider.
 
 ---
 
-## Schnellstart
+## Deployment mit Portainer (empfohlen)
+
+1. **Stacks → Add stack**, Name z. B. `fritz-analyze`, Build method **Repository**.
+2. Repository URL: `https://github.com/tlowcode/FritzAnalyzer`, Reference: `refs/heads/main`,
+   Compose path: `docker-compose.yml`.
+   Da das Repository privat ist: **Authentication** aktivieren, GitHub-Benutzername und ein
+   Personal Access Token (fine-grained, nur dieses Repo, Recht *Contents: Read-only*) eintragen.
+3. Unter **Environment variables** mindestens setzen (alternativ „Load variables from .env file“ mit
+   einer nach `.env.example` ausgefüllten Datei):
+
+   | Name | Beispiel |
+   |---|---|
+   | `FRITZ_HOST` | `192.168.178.1` |
+   | `FRITZ_USER` | `fritzanalyze` |
+   | `FRITZ_PASSWORD` | `…` |
+   | `WEBHOOK_TOKEN` | Ergebnis von `openssl rand -hex 24` |
+   | `HTTP_PORT` | `8000` (optional, Port auf dem Docker-Host) |
+   | `LINE_LABEL` | optional, z. B. Anschluss/Vertragsnummer |
+
+   Alle weiteren Variablen siehe [Konfiguration](#konfiguration-umgebungsvariablen); ohne Angabe gelten die Standardwerte.
+4. **Deploy the stack.** Portainer klont das Repository und baut das Image direkt auf dem Docker-Host
+   (kein Container-Registry nötig). Optional **GitOps updates** aktivieren, damit neue Commits automatisch
+   übernommen werden; manuell über *Pull and redeploy* (mit „Re-pull image“/Neu-Build).
+
+Dashboard: **http://<docker-host>:8000**. Die SQLite-Datenbank liegt im benannten Volume
+`fritz-analyze_fritz-analyze-data` und bleibt bei Updates erhalten.
+
+## Deployment mit Docker Compose (Kommandozeile)
 
 ```bash
-git clone <repo-url> fritz-analyze && cd fritz-analyze
+git clone https://github.com/tlowcode/FritzAnalyzer.git fritz-analyze && cd fritz-analyze
 cp .env.example .env          # FRITZ_HOST, FRITZ_USER, FRITZ_PASSWORD, WEBHOOK_TOKEN eintragen
 docker compose up -d --build
 ```
 
-Dashboard: **http://<docker-host>:8000**
-
-Die Datenbank liegt in `./data/fritz-analyze.db` (Volume `/data`).
+Dashboard: **http://<docker-host>:8000**. Daten im Volume `fritz-analyze_fritz-analyze-data`.
 
 ### Ausprobieren ohne FRITZ!Box (Mock-Modus)
 
 ```bash
-docker compose --profile mock up --build fritz-analyze-mock
+docker compose -f docker-compose.mock.yml up -d --build
 ```
+
+In Portainer genauso als eigener Stack mit Compose path `docker-compose.mock.yml` (keine Variablen nötig).
 
 Dashboard: **http://localhost:8001** – die Mock-Box simuliert eine VDSL2-17a-Leitung mit Vectoring,
 abendlichem Störpegel, CRC-/FEC-Fehlern und gelegentlichen Resyncs; 48 Stunden Verlauf werden beim
@@ -101,6 +128,8 @@ und ein Ereignis „WAN-Ausfall (UniFi-Webhook)“ angelegt.
    openssl rand -hex 24
    docker compose up -d
    ```
+
+   In Portainer: Stack → *Editor*/*Environment variables* → `WEBHOOK_TOKEN` setzen → *Update the stack*.
 
 2. In der **UniFi Network**-App: **Alarm Manager** öffnen (je nach Version unter *Einstellungen →
    Benachrichtigungen / Alarm Manager* oder über das Glocken-Symbol) → **Alarm erstellen**:
@@ -243,7 +272,7 @@ python tests/e2e_mock.py
 
 Der End-to-End-Test startet Fritz!Analyze mit Mock-FRITZ!Box, prüft TR-064 (Digest-Auth), data.lua-Login
 (PBKDF2), Zeitreihe, Token-Schutz, Webhook inkl. Zusammenfassung und Recovery, automatische
-Ausfallerkennung, Berichte und alle Exporte. Im Container: `docker compose run --rm fritz-analyze python tests/e2e_mock.py`.
+Ausfallerkennung, Berichte und alle Exporte. Im Container: `docker compose run --rm --no-deps fritz-analyze python tests/e2e_mock.py`.
 
 Die Mock-Box lässt sich auch einzeln starten (`python -m app.mock_fritzbox`, Port 49999, `mock`/`mock`)
 und steuern: `POST /mock/resync`, `POST /mock/outage?seconds=120`, `GET /mock/state`.

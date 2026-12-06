@@ -1,0 +1,22 @@
+# Testbetrieb ohne echte FRITZ!Box (Mock-FRITZ!Box mit 48 h simulierten Verlaufsdaten)
+#   docker compose -f docker-compose.mock.yml up -d --build
+# In Portainer als eigenen Stack mit Compose path "docker-compose.mock.yml" anlegen.
+services:
+  fritz-analyze-mock:
+    build: .
+    image: fritz-analyze:latest
+    container_name: fritz-analyze-mock
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-8001}:8000"
+    environment:
+      TZ: Europe/Berlin
+      FRITZ_MOCK: "true"
+      MOCK_SEED_HOURS: "48"
+      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-test123}
+      POLL_INTERVAL: "15"
+    volumes:
+      - fritz-analyze-mock-data:/data
+
+volumes:
+  fritz-analyze-mock-data:

@@ -1,3 +1,5 @@
+# Portainer: Stacks → Add stack → Repository → Compose path: docker-compose.yml
+# Variablen im Abschnitt "Environment variables" setzen (oder lokal per .env-Datei).
 services:
   fritz-analyze:
     build: .
@@ -5,29 +7,25 @@ services:
     container_name: fritz-analyze
     restart: unless-stopped
     ports:
-      - "8000:8000"
-    env_file:
-      - path: .env
-        required: false
+      - "${HTTP_PORT:-8000}:8000"
     environment:
       TZ: ${TZ:-Europe/Berlin}
+      FRITZ_HOST: ${FRITZ_HOST:-192.168.178.1}
+      FRITZ_USER: ${FRITZ_USER:-}
+      FRITZ_PASSWORD: ${FRITZ_PASSWORD:-}
+      FRITZ_TR064_PORT: ${FRITZ_TR064_PORT:-49000}
+      FRITZ_USE_DATALUA: ${FRITZ_USE_DATALUA:-true}
+      FRITZ_WEB_PORT: ${FRITZ_WEB_PORT:-80}
+      POLL_INTERVAL: ${POLL_INTERVAL:-30}
+      RETENTION_DAYS: ${RETENTION_DAYS:-400}
+      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-}
+      OUTAGE_WINDOW_BEFORE_MIN: ${OUTAGE_WINDOW_BEFORE_MIN:-60}
+      OUTAGE_WINDOW_AFTER_MIN: ${OUTAGE_WINDOW_AFTER_MIN:-30}
+      WEBHOOK_MERGE_SEC: ${WEBHOOK_MERGE_SEC:-120}
+      LINE_LABEL: ${LINE_LABEL:-}
+      FRITZ_MOCK: ${FRITZ_MOCK:-false}
     volumes:
-      - ./data:/data
+      - fritz-analyze-data:/data
 
-  # Testbetrieb ohne echte FRITZ!Box:  docker compose --profile mock up --build fritz-analyze-mock
-  fritz-analyze-mock:
-    profiles: ["mock"]
-    build: .
-    image: fritz-analyze:latest
-    container_name: fritz-analyze-mock
-    ports:
-      - "8001:8000"
-    environment:
-      TZ: Europe/Berlin
-      FRITZ_MOCK: "true"
-      MOCK_SEED_HOURS: "48"
-      WEBHOOK_TOKEN: "test123"
-      POLL_INTERVAL: "15"
-      DB_PATH: /data/fritz-analyze-mock.db
-    volumes:
-      - ./data:/data
+volumes:
+  fritz-analyze-data:
